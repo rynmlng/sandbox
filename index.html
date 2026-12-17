@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Connection monitor</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 :root{color-scheme:light dark;--bg:light-dark(#d5dbe0,#16191c);--panel:light-dark(#ffffff,#22272b);--ink:light-dark(#0b0d0e,#f2f4f5);--soft:light-dark(#4a535a,#a9b2b9);--line:light-dark(#c9d0d6,#353c42);--bar:light-dark(#0b0d0e,#e9edf0);--red:light-dark(#d01c10,#ff5a4e);--gap:light-dark(#e3e7ea,#2a3035)}
 *{box-sizing:border-box;min-width:0}
@@ -31,7 +32,11 @@ h2{font-size:20px;margin-bottom:10px}
 .stats .num{font-size:28px;display:block}
 .red{color:var(--red)}
 canvas{display:block;width:100%}
-#g{height:240px}#map{height:260px}
+#g{height:240px}
+#map{height:340px;border-radius:12px;overflow:hidden;background:var(--gap);color:var(--soft);display:grid;place-items:center;text-align:center;padding:0}
+.maphead{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}.maphead h2{margin:0}
+#follow{background:transparent;border:1.5px solid var(--soft);padding:0 16px}
+.leaflet-container{font:14px system-ui,Roboto,sans-serif}
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;margin-top:8px}
 .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
 #log{list-style:none;margin:0;padding:0}
@@ -77,9 +82,9 @@ canvas{display:block;width:100%}
 </section>
 
 <section class="panel">
-  <h2>Route</h2>
-  <canvas id="map" aria-label="Sketch of your route with outages as red dots"></canvas>
-  <div class="legend soft"><span><i style="background:var(--bar)"></i>Where you went</span><span><i style="background:var(--red);border-radius:50%"></i>Outage</span><span><i style="border:2px solid var(--ink);border-radius:50%"></i>You now</span></div>
+  <div class="maphead"><h2>Map</h2><button id="follow" type="button" hidden>Follow me</button></div>
+  <div id="map" aria-label="Map of your route with outages as red dots">Press Start and allow location to see your route.</div>
+  <div class="legend soft"><span><i style="background:#1d4ed8"></i>Where you went</span><span><i style="background:var(--red);border-radius:50%"></i>Outage (tap for details)</span><span><i style="background:#1a73e8;border-radius:50%;outline:2px solid #fff"></i>You now</span></div>
 </section>
 
 <section class="panel">
@@ -90,6 +95,7 @@ canvas{display:block;width:100%}
 <p class="soft note">Each ping asks Google for a tiny reply and times it. Every 10 seconds the page also looks up which network your data goes through. Keep this page on screen while you test: if you lock the phone or switch apps, the browser pauses it, and that time shows as paused rather than as an outage. Your session stays in this browser only. <span id="wl"></span></p>
 </main>
 
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -154,7 +160,7 @@ function startGeo() {
     $("loc").textContent = "Location: on (±" + Math.round(pos.acc) + " m)";
     drawMap();
   }, err => {
-    $("loc").textContent = err.code === 1 ? "Location: blocked. This browser won't share it with a saved file, or you tapped Block." : "Location: can't get a fix right now";
+    $("loc").textContent = err.code === 1 ? "Location: blocked. Allow it for this site in Chrome's site settings (tap the icon left of the address)." : "Location: can't get a fix right now";
   }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
 }
 const dist = (a, b) => { const R = 6371e3, r = Math.PI / 180, x = (b.lng - a.lng) * r * Math.cos((a.lat + b.lat) / 2 * r), y = (b.lat - a.lat) * r; return Math.hypot(x, y) * R; };
@@ -216,30 +222,42 @@ function draw() {
   x.textBaseline = "bottom"; x.fillText("5 min ago", 0, h); x.textAlign = "right"; x.fillText("now", w, h); x.textAlign = "left"; x.textBaseline = "alphabetic";
 }
 
+// Street map (Leaflet + OpenStreetMap). Outage dots are rebuilt only when the outage list changes.
+let map = null, line = null, me = null, dots = null, dotsKey = "", fitted = false, follow = true;
 function drawMap() {
-  const c = $("map"); if (!c.clientWidth) return;
-  const [x, w, h] = fit(c);
+  const box = $("map");
+  if (!window.L) { box.textContent = "The map couldn't load. Check your connection and reload."; return; }
   const pts = S.route.concat(outs().filter(o => o.lat != null));
-  x.fillStyle = col("--soft"); x.font = "14px system-ui, Roboto, sans-serif";
-  if (!pts.length) { x.fillText(watch === null ? "Press Start and allow location to sketch your route." : "Waiting for your location…", 8, 24); return; }
-  const lat0 = pts.reduce((a, p) => a + p.lat, 0) / pts.length, k = Math.cos(lat0 * Math.PI / 180);
-  const xs = pts.map(p => p.lng * k), ys = pts.map(p => -p.lat);
-  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys), pad = 16;
-  const sc = Math.min((w - 2 * pad) / Math.max(maxX - minX, 0.002), (h - 2 * pad) / Math.max(maxY - minY, 0.002));
-  const ox = (w - (maxX - minX) * sc) / 2, oy = (h - (maxY - minY) * sc) / 2;
-  const P = p => [ox + (p.lng * k - minX) * sc, oy + (-p.lat - minY) * sc];
-  x.strokeStyle = col("--bar"); x.lineWidth = 3; x.lineJoin = x.lineCap = "round"; x.beginPath();
-  S.route.forEach((p, i) => { const [a, b] = P(p); i ? x.lineTo(a, b) : x.moveTo(a, b); }); x.stroke();
-  x.fillStyle = col("--red");
-  for (const o of outs()) if (o.lat != null) { const [a, b] = P(o); x.beginPath(); x.arc(a, b, 7, 0, 7); x.fill(); }
-  if (pos) { const [a, b] = P(pos); x.strokeStyle = col("--ink"); x.lineWidth = 3; x.beginPath(); x.arc(a, b, 9, 0, 7); x.stroke(); }
-  const km = w / sc * 111;
-  x.fillStyle = col("--soft"); x.font = "12px system-ui, Roboto, sans-serif"; x.textBaseline = "bottom";
-  x.fillText("about " + (km < 1 ? Math.round(km * 1000) + " m" : km.toFixed(1) + " km") + " across", 6, h - 4); x.textBaseline = "alphabetic";
+  if (!map) {
+    if (!pts.length && !pos) { box.textContent = watch === null ? "Press Start and allow location to see your route." : "Waiting for your location…"; return; }
+    box.textContent = ""; box.style.display = "block";
+    map = L.map(box, { zoomControl: true });
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+    line = L.polyline([], { color: "#1d4ed8", weight: 5, opacity: 0.8 }).addTo(map);
+    dots = L.layerGroup().addTo(map);
+    map.on("dragstart", () => { follow = false; $("follow").hidden = false; });
+  }
+  line.setLatLngs(S.route.map(p => [p.lat, p.lng]));
+  const all = outs().filter(o => o.lat != null), key = all.length + ":" + all.map(o => o.open ? "o" : o.end).join(",");
+  if (key !== dotsKey) {
+    dotsKey = key; dots.clearLayers();
+    for (const o of all) {
+      const tip = document.createElement("div");
+      tip.textContent = clock(o.start) + " · " + (o.open ? "ongoing" : "about " + dur(outLen(o))) + (o.net ? " · " + o.net : "");
+      L.circleMarker([o.lat, o.lng], { radius: 9, color: "#ffffff", weight: 2, fillColor: "#d01c10", fillOpacity: 1 }).bindPopup(tip).addTo(dots);
+    }
+  }
+  if (pos) { if (me) me.setLatLng([pos.lat, pos.lng]); else me = L.circleMarker([pos.lat, pos.lng], { radius: 8, color: "#ffffff", weight: 3, fillColor: "#1a73e8", fillOpacity: 1 }).addTo(map); }
+  if (!fitted) {
+    fitted = true;
+    if (pts.length > 1) map.fitBounds(L.latLngBounds(pts.map(p => [p.lat, p.lng])), { padding: [24, 24], maxZoom: 17 });
+    else { const p = pos || pts[0]; map.setView([p.lat, p.lng], 16); }
+  } else if (follow && pos && on) map.panTo([pos.lat, pos.lng], { animate: false });
 }
+$("follow").addEventListener("click", () => { follow = true; $("follow").hidden = true; if (map && pos) map.setView([pos.lat, pos.lng], Math.max(map.getZoom(), 15)); });
 
 function start() { on = true; wake(); startGeo(); lookup(); netTimer = setInterval(lookup, NET_EVERY); loop(); tick = setInterval(draw, 1000); render(); }
-function stop() { on = false; clearTimeout(timer); clearInterval(tick); clearInterval(netTimer); closeOpen(); if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null; if (lock) lock.release().catch(() => {}); lock = null; $("loc").textContent = "Location: off"; save(true); render(); }
+function stop() { on = false; clearTimeout(timer); clearInterval(tick); clearInterval(netTimer); closeOpen(); if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null; if (lock) lock.release().catch(() => {}); lock = null; if (!/blocked/.test($("loc").textContent)) $("loc").textContent = "Location: off"; fitted = false; save(true); render(); }   // on Stop the map zooms out to the whole route
 
 $("go").addEventListener("click", () => on ? stop() : start());
 $("reset").addEventListener("click", () => { S.samples = []; S.events = []; S.gaps = []; S.route = []; save(true); render(); });
@@ -249,7 +267,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { hiddenAt = Date.now(); closeOpen(); save(true); }
   else { if (hiddenAt) S.gaps.push({ from: hiddenAt, to: Date.now() }); hiddenAt = null; wake(); lookup(); render(); }
 });
-new ResizeObserver(() => { draw(); drawMap(); }).observe(document.body);
+new ResizeObserver(() => { draw(); if (map) map.invalidateSize(); }).observe(document.body);
 $("every").value = String(S.every);
 render();
 }
