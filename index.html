@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connection monitor</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#d5dbe0,#16191c);--panel:light-dark(#ffffff,#22272b);--ink:light-dark(#0b0d0e,#f2f4f5);--soft:light-dark(#4a535a,#a9b2b9);--line:light-dark(#c9d0d6,#353c42);--bar:light-dark(#0b0d0e,#e9edf0);--red:light-dark(#d01c10,#ff5a4e);--gap:light-dark(#e3e7ea,#2a3035)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Roboto,sans-serif;overflow-x:clip}
+h1,h2,.num{font-weight:700;line-height:1.05;margin:0;letter-spacing:-0.01em}
+main{max-width:1000px;margin:0 auto;padding:16px;display:grid;gap:14px}
+.panel{background:var(--panel);border-radius:18px;padding:18px}
+.soft{color:var(--soft)}
+button,select{font:600 16px system-ui,Roboto,sans-serif;min-height:44px;border-radius:999px;cursor:pointer;color:var(--ink)}
+button:focus-visible,select:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;justify-content:space-between}
+h1{font-size:clamp(28px,6vw,38px)}
+h2{font-size:20px;margin-bottom:10px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+#go{background:var(--ink);color:var(--bg);border:0;padding:0 28px;min-width:112px}
+#go.on{background:var(--red);color:#fff}
+#reset,select{background:transparent;border:1.5px solid var(--soft);padding:0 16px}
+.top{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:14px}
+@media(max-width:700px){.top{grid-template-columns:minmax(0,1fr)}}
+#big{font-size:clamp(48px,12vw,72px)}
+#big.bad{color:var(--red)}
+#net{font-size:22px;font-weight:700;margin-top:10px}
+.stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.stats div{background:var(--gap);border-radius:14px;padding:12px 14px}
+.stats .num{font-size:28px;display:block}
+.red{color:var(--red)}
+canvas{display:block;width:100%}
+#g{height:240px}#map{height:260px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:14px;margin-top:8px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+#log{list-style:none;margin:0;padding:0}
+#log li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;padding:10px 0;border-top:1px solid var(--line)}
+#log li:first-child{border-top:0}
+#log a{color:inherit}
+.note{font-size:14px;margin:0 4px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Connection monitor</h1>
+  <div class="ctl">
+    <label class="soft" for="every">Every</label>
+    <select id="every"><option value="1000">1 s</option><option value="2000" selected>2 s</option><option value="5000">5 s</option></select>
+    <button id="reset" type="button">Reset</button>
+    <button id="go" type="button">Start</button>
+  </div>
+</header>
+
+<section class="top">
+  <div class="panel">
+    <div class="soft">Last ping</div>
+    <div id="big" class="num">Ready</div>
+    <div id="state" style="font-weight:600;margin-top:8px">Press Start before your call</div>
+    <div id="net">Network: –</div>
+    <div id="loc" class="soft">Location: off</div>
+  </div>
+  <div class="stats">
+    <div><span class="num" id="sPings">0</span><span class="soft">pings</span></div>
+    <div><span class="num red" id="sDrops">0</span><span class="soft">missed</span></div>
+    <div><span class="num" id="sLong">–</span><span class="soft">longest outage</span></div>
+    <div><span class="num" id="sMed">–</span><span class="soft">typical reply</span></div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Last 5 minutes</h2>
+  <canvas id="g" aria-label="Bar graph of ping times over the last 5 minutes; red bars are missed pings"></canvas>
+  <div class="legend soft"><span><i style="background:var(--bar)"></i>Reply time</span><span><i style="background:var(--red)"></i>No answer in 3 s</span><span><i style="background:var(--gap);outline:1px solid var(--line)"></i>Paused (screen off or app hidden)</span></div>
+</section>
+
+<section class="panel">
+  <h2>Route</h2>
+  <canvas id="map" aria-label="Sketch of your route with outages as red dots"></canvas>
+  <div class="legend soft"><span><i style="background:var(--bar)"></i>Where you went</span><span><i style="background:var(--red);border-radius:50%"></i>Outage</span><span><i style="border:2px solid var(--ink);border-radius:50%"></i>You now</span></div>
+</section>
+
+<section class="panel">
+  <h2>Events</h2>
+  <ul id="log"><li class="soft">None yet.</li></ul>
+</section>
+
+<p class="soft note">Each ping asks Google for a tiny reply and times it. Every 10 seconds the page also looks up which network your data goes through. Keep this page on screen while you test: if you lock the phone or switch apps, the browser pauses it, and that time shows as paused rather than as an outage. Your session stays in this browser only. <span id="wl"></span></p>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const WIN = 5 * 60e3, TIMEOUT = 3000, NET_EVERY = 10e3, KEEP = 5400, KEY = "connmon-v1";
+let S = { every: 2000, samples: [], events: [], gaps: [], route: [] };
+let on = false, timer = null, tick = null, netTimer = null, lock = null, hiddenAt = null, watch = null, pos = null, net = null, lastSave = 0;
+
+const sp = ms => ms >= 1000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms) + " ms";
+const clock = t => new Date(t).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+const dur = ms => { const s = Math.max(1, Math.round(ms / 1000)); return s < 60 ? s + " s" : Math.floor(s / 60) + " min " + (s % 60) + " s"; };
+const outs = () => S.events.filter(e => e.kind === "out");
+const outLen = o => (o.open ? Date.now() : o.end) - o.start;
+const here = () => pos ? { lat: pos.lat, lng: pos.lng } : {};
+
+try { const saved = JSON.parse(localStorage.getItem(KEY)); if (saved && Array.isArray(saved.samples)) S = { ...S, ...saved }; } catch (e) {}
+const save = force => { if (!force && Date.now() - lastSave < 10e3) return; lastSave = Date.now(); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+
+async function ping() {
+  const ctl = new AbortController(), k = setTimeout(() => ctl.abort(), TIMEOUT), t0 = performance.now();
+  try { await fetch("https://www.google.com/generate_204?t=" + Date.now(), { mode: "no-cors", cache: "no-store", signal: ctl.signal }); return performance.now() - t0; }
+  catch (e) { return null; } finally { clearTimeout(k); }
+}
+
+async function lookup() {
+  try {
+    const ctl = new AbortController(), k = setTimeout(() => ctl.abort(), 5000);
+    const r = await fetch("https://ipinfo.io/json", { cache: "no-store", signal: ctl.signal }); clearTimeout(k);
+    if (!r.ok) return;
+    const org = String((await r.json()).org || "").replace(/^AS\d+\s*/, "").replace(/,?\s*(Inc\.?|LLC|L\.L\.C\.|Corp\.?|Corporation|Ltd\.?)$/i, "").trim();
+    if (!org) return;
+    if (net && org !== net && on) S.events.push({ kind: "net", t: Date.now(), from: net, to: org, ...here() });
+    net = org; render();
+  } catch (e) {}
+}
+
+async function loop() {
+  if (!on) return;
+  const t = Date.now(), ms = await ping();
+  if (!on) return;
+  if (!document.hidden) add(t, ms);
+  timer = setTimeout(loop, Math.max(0, S.every - (Date.now() - t)));
+}
+
+function add(t, ms) {
+  S.samples.push({ t, ms, net, ...here() });
+  if (S.samples.length > KEEP) S.samples.shift();
+  const all = outs(), o = all[all.length - 1];
+  if (ms === null) { if (o && o.open) o.n++; else S.events.push({ kind: "out", start: t, n: 1, open: true, net, ...here() }); }
+  else if (o && o.open) { o.open = false; o.end = t; }
+  save(); render();
+}
+
+function closeOpen() { const all = outs(), o = all[all.length - 1]; if (o && o.open) { o.open = false; o.end = Date.now(); } }
+
+function startGeo() {
+  if (!("geolocation" in navigator)) { $("loc").textContent = "Location: not available in this browser"; return; }
+  $("loc").textContent = "Location: asking…";
+  watch = navigator.geolocation.watchPosition(p => {
+    pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+    const last = S.route[S.route.length - 1];
+    if (!last || dist(last, pos) > 15) { S.route.push({ lat: pos.lat, lng: pos.lng, t: Date.now() }); if (S.route.length > 4000) S.route.shift(); }
+    $("loc").textContent = "Location: on (±" + Math.round(pos.acc) + " m)";
+    drawMap();
+  }, err => {
+    $("loc").textContent = err.code === 1 ? "Location: blocked. This browser won't share it with a saved file, or you tapped Block." : "Location: can't get a fix right now";
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 });
+}
+const dist = (a, b) => { const R = 6371e3, r = Math.PI / 180, x = (b.lng - a.lng) * r * Math.cos((a.lat + b.lat) / 2 * r), y = (b.lat - a.lat) * r; return Math.hypot(x, y) * R; };
+
+async function wake() {
+  try { lock = await navigator.wakeLock.request("screen"); $("wl").textContent = "The screen stays on while it runs."; }
+  catch (e) { lock = null; $("wl").textContent = "This page can't keep your screen on here, so set a longer screen timeout before a test."; }
+}
+
+function render() {
+  const s = S.samples, last = s[s.length - 1], all = outs();
+  const oks = s.filter(x => x.ms !== null).map(x => x.ms).sort((a, b) => a - b);
+  const big = $("big");
+  big.textContent = !last ? "Ready" : last.ms === null ? "No answer" : sp(last.ms);
+  big.classList.toggle("bad", !!last && last.ms === null);
+  $("go").textContent = on ? "Stop" : "Start";
+  $("go").classList.toggle("on", on);
+  $("state").textContent = on ? "Running · every " + S.every / 1000 + " s" : s.length ? "Stopped" : "Press Start before your call";
+  $("net").textContent = "Network: " + (net || (on ? "looking up…" : "–"));
+  $("sPings").textContent = s.length;
+  $("sDrops").textContent = s.filter(x => x.ms === null).length;
+  $("sLong").textContent = all.length ? dur(Math.max(...all.map(outLen))) : "–";
+  $("sMed").textContent = oks.length ? sp(oks[Math.floor(oks.length / 2)]) : "–";
+  const log = $("log"); log.replaceChildren();
+  if (!S.events.length) { const li = document.createElement("li"); li.className = "soft"; li.textContent = "None yet."; log.append(li); }
+  for (const e of [...S.events].reverse().slice(0, 200)) {
+    const li = document.createElement("li"), a = document.createElement("span"), b = document.createElement("span");
+    if (e.kind === "out") {
+      a.textContent = clock(e.start) + " · " + e.n + (e.n === 1 ? " ping" : " pings") + " missed" + (e.net ? " on " + e.net : "");
+      b.className = "red"; b.style.fontWeight = 700; b.textContent = e.open ? "ongoing" : "about " + dur(outLen(e));
+    } else {
+      a.textContent = clock(e.t) + " · network changed from " + e.from + " to " + e.to;
+    }
+    li.append(a);
+    if (e.lat != null) { const m = document.createElement("a"); m.href = "https://www.google.com/maps?q=" + e.lat.toFixed(5) + "," + e.lng.toFixed(5); m.target = "_blank"; m.rel = "noopener"; m.textContent = "Map"; m.className = "soft"; b.append(e.kind === "out" ? " · " : "", m); }
+    li.append(b); log.append(li);
+  }
+  draw(); drawMap();
+}
+
+const probe = document.createElement("i"); probe.style.display = "none"; document.body.append(probe);
+const col = v => { probe.style.color = "var(" + v + ")"; return getComputedStyle(probe).color; };
+const fit = c => { const w = c.clientWidth, h = c.clientHeight, d = devicePixelRatio || 1; if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); } const x = c.getContext("2d"); x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, w, h); return [x, w, h]; };
+
+function draw() {
+  const c = $("g"); if (!c.clientWidth) return;
+  const [x, w, h] = fit(c);
+  const last = S.samples[S.samples.length - 1], now = on || !last ? Date.now() : last.t, from = now - WIN, H = h - 22;
+  const vis = S.samples.filter(s => s.t >= from), top = Math.max(300, ...vis.filter(s => s.ms !== null).map(s => s.ms)) * 1.15;
+  const X = t => (t - from) / WIN * w, bw = Math.max(2, w * S.every / WIN - 1);
+  x.fillStyle = col("--gap");
+  for (const g of S.gaps) if (g.to > from) { const a = X(Math.max(g.from, from)); x.fillRect(a, 0, X(g.to) - a, H); }
+  if (hiddenAt) x.fillRect(X(Math.max(hiddenAt, from)), 0, w, H);
+  const bar = col("--bar"), red = col("--red");
+  for (const s of vis) { const px = X(s.t); if (s.ms === null) { x.fillStyle = red; x.fillRect(px - bw, 0, bw, H); } else { const bh = Math.max(2, s.ms / top * H); x.fillStyle = bar; x.fillRect(px - bw, H - bh, bw, bh); } }
+  x.strokeStyle = col("--line"); x.fillStyle = col("--soft"); x.font = "12px system-ui, Roboto, sans-serif"; x.lineWidth = 1;
+  for (const v of [100, 250, 500, 1000, 2000, 5000]) if (v < top) { const y = Math.round(H - v / top * H) + 0.5; x.beginPath(); x.moveTo(0, y); x.lineTo(w, y); x.stroke(); x.fillText(sp(v), 4, y - 4); }
+  x.beginPath(); x.moveTo(0, H + 0.5); x.lineTo(w, H + 0.5); x.stroke();
+  x.textBaseline = "bottom"; x.fillText("5 min ago", 0, h); x.textAlign = "right"; x.fillText("now", w, h); x.textAlign = "left"; x.textBaseline = "alphabetic";
+}
+
+function drawMap() {
+  const c = $("map"); if (!c.clientWidth) return;
+  const [x, w, h] = fit(c);
+  const pts = S.route.concat(outs().filter(o => o.lat != null));
+  x.fillStyle = col("--soft"); x.font = "14px system-ui, Roboto, sans-serif";
+  if (!pts.length) { x.fillText(watch === null ? "Press Start and allow location to sketch your route." : "Waiting for your location…", 8, 24); return; }
+  const lat0 = pts.reduce((a, p) => a + p.lat, 0) / pts.length, k = Math.cos(lat0 * Math.PI / 180);
+  const xs = pts.map(p => p.lng * k), ys = pts.map(p => -p.lat);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys), pad = 16;
+  const sc = Math.min((w - 2 * pad) / Math.max(maxX - minX, 0.002), (h - 2 * pad) / Math.max(maxY - minY, 0.002));
+  const ox = (w - (maxX - minX) * sc) / 2, oy = (h - (maxY - minY) * sc) / 2;
+  const P = p => [ox + (p.lng * k - minX) * sc, oy + (-p.lat - minY) * sc];
+  x.strokeStyle = col("--bar"); x.lineWidth = 3; x.lineJoin = x.lineCap = "round"; x.beginPath();
+  S.route.forEach((p, i) => { const [a, b] = P(p); i ? x.lineTo(a, b) : x.moveTo(a, b); }); x.stroke();
+  x.fillStyle = col("--red");
+  for (const o of outs()) if (o.lat != null) { const [a, b] = P(o); x.beginPath(); x.arc(a, b, 7, 0, 7); x.fill(); }
+  if (pos) { const [a, b] = P(pos); x.strokeStyle = col("--ink"); x.lineWidth = 3; x.beginPath(); x.arc(a, b, 9, 0, 7); x.stroke(); }
+  const km = w / sc * 111;
+  x.fillStyle = col("--soft"); x.font = "12px system-ui, Roboto, sans-serif"; x.textBaseline = "bottom";
+  x.fillText("about " + (km < 1 ? Math.round(km * 1000) + " m" : km.toFixed(1) + " km") + " across", 6, h - 4); x.textBaseline = "alphabetic";
+}
+
+function start() { on = true; wake(); startGeo(); lookup(); netTimer = setInterval(lookup, NET_EVERY); loop(); tick = setInterval(draw, 1000); render(); }
+function stop() { on = false; clearTimeout(timer); clearInterval(tick); clearInterval(netTimer); closeOpen(); if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null; if (lock) lock.release().catch(() => {}); lock = null; $("loc").textContent = "Location: off"; save(true); render(); }
+
+$("go").addEventListener("click", () => on ? stop() : start());
+$("reset").addEventListener("click", () => { S.samples = []; S.events = []; S.gaps = []; S.route = []; save(true); render(); });
+$("every").addEventListener("change", e => { S.every = +e.target.value; save(true); draw(); });
+document.addEventListener("visibilitychange", () => {
+  if (!on) return;
+  if (document.hidden) { hiddenAt = Date.now(); closeOpen(); save(true); }
+  else { if (hiddenAt) S.gaps.push({ from: hiddenAt, to: Date.now() }); hiddenAt = null; wake(); lookup(); render(); }
+});
+new ResizeObserver(() => { draw(); drawMap(); }).observe(document.body);
+$("every").value = String(S.every);
+render();
+}
+</script>
+</body>
+</html>
