@@ -43,6 +43,10 @@ canvas{display:block;width:100%}
 #log li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;padding:10px 0;border-top:1px solid var(--line)}
 #log li:first-child{border-top:0}
 #log a{color:inherit}
+#log .why{flex-basis:100%;font-size:14px}
+#log .verdict{flex-basis:100%;font-weight:700}
+#sumHead{font-size:26px;margin:2px 0 8px}
+#sum p{margin:0 0 8px}#sum a{color:inherit;font-weight:600}
 .note{font-size:14px;margin:0 4px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -76,6 +80,12 @@ canvas{display:block;width:100%}
 </section>
 
 <section class="panel">
+  <div class="soft">What it found</div>
+  <h2 id="sumHead">Nothing recorded yet</h2>
+  <div id="sum"></div>
+</section>
+
+<section class="panel">
   <h2>Last 5 minutes</h2>
   <canvas id="g" aria-label="Bar graph of ping times over the last 5 minutes; red bars are missed pings"></canvas>
   <div class="legend soft"><span><i style="background:var(--bar)"></i>Reply time</span><span><i style="background:var(--red)"></i>No answer in 3 s</span><span><i style="background:var(--gap);outline:1px solid var(--line)"></i>Paused (screen off or app hidden)</span></div>
@@ -92,7 +102,7 @@ canvas{display:block;width:100%}
   <ul id="log"><li class="soft">None yet.</li></ul>
 </section>
 
-<p class="soft note">Each ping asks Google for a tiny reply and times it. Every 10 seconds the page also looks up which network your data goes through. Keep this page on screen while you test: if you lock the phone or switch apps, the browser pauses it, and that time shows as paused rather than as an outage. Your session stays in this browser only. <span id="wl"></span></p>
+<p class="soft note">Each ping asks Google for a tiny reply and times it, with a second check to Cloudflare at the same moment. Every 10 seconds the page also looks up which network and address your data goes through. Each outage notes how it failed, whether Cloudflare answered, whether your address changed afterward, your speed, and what Chrome saw. Keep this page on screen while you test: if you lock the phone or switch apps, the browser pauses it, and that time shows as paused rather than as an outage. Your session stays in this browser only. <span id="wl"></span></p>
 </main>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -113,40 +123,106 @@ const here = () => pos ? { lat: pos.lat, lng: pos.lng } : {};
 try { const saved = JSON.parse(localStorage.getItem(KEY)); if (saved && Array.isArray(saved.samples)) S = { ...S, ...saved }; } catch (e) {}
 const save = force => { if (!force && Date.now() - lastSave < 10e3) return; lastSave = Date.now(); try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
 
-async function ping() {
-  const ctl = new AbortController(), k = setTimeout(() => ctl.abort(), TIMEOUT), t0 = performance.now();
-  try { await fetch("https://www.google.com/generate_204?t=" + Date.now(), { mode: "no-cors", cache: "no-store", signal: ctl.signal }); return performance.now() - t0; }
-  catch (e) { return null; } finally { clearTimeout(k); }
+// One timed request. A failure is "timeout" (connected, nothing came back in 3 s) or "error" (failed at once: no data connection).
+async function probe(url) {
+  const ctl = new AbortController(), t0 = performance.now(); let late = false;
+  const k = setTimeout(() => { late = true; ctl.abort(); }, TIMEOUT);
+  try { await fetch(url + "?t=" + Date.now(), { mode: "no-cors", cache: "no-store", signal: ctl.signal }); return { ms: performance.now() - t0 }; }
+  catch (e) { return { ms: null, fail: late ? "timeout" : "error" }; } finally { clearTimeout(k); }
 }
+const GOOGLE = "https://www.google.com/generate_204", CLOUDFLARE = "https://1.1.1.1/cdn-cgi/trace";
+let ip = null;
+const connNow = () => { const c = navigator.connection; return c ? { type: c.type || null, eff: c.effectiveType || null } : null; };
+const mph = () => pos && pos.speed != null && pos.speed >= 0 ? pos.speed * 2.23694 : null;
 
 async function lookup() {
   try {
     const ctl = new AbortController(), k = setTimeout(() => ctl.abort(), 5000);
     const r = await fetch("https://ipinfo.io/json", { cache: "no-store", signal: ctl.signal }); clearTimeout(k);
     if (!r.ok) return;
-    const org = String((await r.json()).org || "").replace(/^AS\d+\s*/, "").replace(/,?\s*(Inc\.?|LLC|L\.L\.C\.|Corp\.?|Corporation|Ltd\.?)$/i, "").trim();
-    if (!org) return;
-    if (net && org !== net && on) S.events.push({ kind: "net", t: Date.now(), from: net, to: org, ...here() });
-    net = org; render();
+    const j = await r.json(), org = String(j.org || "").replace(/^AS\d+\s*/, "").replace(/,?\s*(Inc\.?|LLC|L\.L\.C\.|Corp\.?|Corporation|Ltd\.?)$/i, "").trim();
+    if (org) { if (net && org !== net && on) S.events.push({ kind: "net", t: Date.now(), from: net, to: org, ...here() }); net = org; }
+    if (j.ip) {
+      if (ip && j.ip !== ip && on) S.events.push({ kind: "ip", t: Date.now(), ...here() });
+      ip = j.ip;
+      for (const o of outs()) if (o.waitIp) { o.newIp = !!o.ip && o.ip !== ip; delete o.waitIp; }
+    }
+    render();
   } catch (e) {}
 }
 
 async function loop() {
   if (!on) return;
-  const t = Date.now(), ms = await ping();
+  const t = Date.now(), [g, c] = await Promise.all([probe(GOOGLE), probe(CLOUDFLARE)]);
   if (!on) return;
-  if (!document.hidden) add(t, ms);
+  if (!document.hidden) add(t, g, c);
   timer = setTimeout(loop, Math.max(0, S.every - (Date.now() - t)));
 }
 
-function add(t, ms) {
-  S.samples.push({ t, ms, net, ...here() });
+function add(t, g, c) {
+  S.samples.push({ t, ms: g.ms, f: g.fail || null, cf: c.ms !== null, net, ...here() });
   if (S.samples.length > KEEP) S.samples.shift();
-  const all = outs(), o = all[all.length - 1];
-  if (ms === null) { if (o && o.open) o.n++; else S.events.push({ kind: "out", start: t, n: 1, open: true, net, ...here() }); }
-  else if (o && o.open) { o.open = false; o.end = t; }
+  const all = outs(); let o = all[all.length - 1];
+  if (g.ms === null) {
+    if (!o || !o.open) { o = { kind: "out", start: t, n: 0, open: true, net, ip, conn: connNow(), v: mph(), ...here() }; S.events.push(o); }
+    o.n++;
+    o[g.fail === "timeout" ? "to" : "er"] = (o[g.fail === "timeout" ? "to" : "er"] || 0) + 1;
+    o[c.ms !== null ? "cfOk" : "cfBad"] = (o[c.ms !== null ? "cfOk" : "cfBad"] || 0) + 1;
+  } else if (o && o.open) { o.open = false; o.end = t; o.waitIp = true; lookup(); }
   save(); render();
 }
+
+// The page's own reading of an outage: a short verdict and what it means for calls.
+function verdict(o) {
+  const near = S.events.some(e => e.kind === "net" && Math.abs(e.t - o.start) < 30e3);
+  if (near) return { key: "switch", title: "Network switch", why: "This happened as you switched networks, such as leaving Wi-Fi for cellular. A call can stall during the switch." };
+  if (!(o.cfOk || o.cfBad)) return { key: "old", title: "Not enough detail", why: "Recorded before the page logged details." };
+  if (o.cfOk && !o.cfBad) return { key: "google", title: "Not your connection", why: "Cloudflare still answered, so only the route to Google failed. This shouldn't affect calls." };
+  if (o.cfOk && o.cfBad) return { key: "partial", title: "Partial outage", why: "Some checks got through and some didn't: an unsteady connection rather than a full drop." };
+  if (o.newIp === true) return { key: "handoff", title: "Likely a handoff drop", why: "Your connection went down and came back with a new address, so the network dropped you and reconnected you, as happens when a handoff between towers or between 5G and LTE fails. Calls usually drop or go silent here." };
+  if (o.er && !o.to) return { key: "signal", title: "Likely lost signal", why: "Requests failed instantly, so your phone briefly had no data connection at all, then got it back on the same connection. This points to a coverage gap." };
+  if (o.newIp === false) return { key: "stall", title: "Likely weak coverage", why: "You stayed connected but nothing got through for a few seconds, then it recovered on the same connection. This points to weak or overloaded coverage. Calls go silent here." };
+  return { key: "down", title: "Connection down", why: "Both checks failed. The page is still checking whether you were reconnected." };
+}
+const CALLS = { handoff: 1, signal: 1, stall: 1, down: 1, partial: 1, switch: 1 };
+
+function summary() {
+  const all = outs().filter(o => !o.open), real = all.map(o => [o, verdict(o)]).filter(([, v]) => CALLS[v.key]);
+  if (!all.length) return { head: S.samples.length ? "No outages yet" : "Nothing recorded yet", lines: [S.samples.length ? "Every ping has been answered so far." : "Start the monitor and drive your usual route."] };
+  if (!real.length) return { head: "No problems with your connection", lines: ["The outages so far were on Google's side or were recorded before the page logged details."] };
+  const count = {}; for (const [, v] of real) count[v.title] = (count[v.title] || 0) + 1;
+  const [top, n] = Object.entries(count).sort((a, b) => b[1] - a[1])[0];
+  const lines = [n + " of your " + real.length + " connection outage" + (real.length === 1 ? "" : "s") + ": " + top.toLowerCase() + "."];
+  const why = { "Likely a handoff drop": "Your phone keeps getting dropped and reconnected, which points to a failed handoff between towers or between 5G and LTE. That's worth reporting to Google Fi with these times and places.", "Likely weak coverage": "Your connection stays up but stalls, which points to weak or overloaded coverage where it happens.", "Likely lost signal": "Your phone briefly loses its data connection, which points to a coverage gap where it happens.", "Network switch": "These line up with switching networks, such as leaving home Wi-Fi.", "Partial outage": "Your connection is unsteady there rather than fully dropping.", "Connection down": "The page is still checking the details." }[top];
+  if (why) lines.push(why);
+  const geo = real.map(([o]) => o).filter(o => o.lat != null); let best = [];
+  for (const a of geo) { const g = geo.filter(b => dist(a, b) < 300); if (g.length > best.length) best = g; }
+  if (best.length >= 2) lines.push(best.length + " of them happened within 300 m of the same spot, so it's a repeat trouble spot rather than bad luck.");
+  if (real.length < 3) lines.push("A few more drives will make this clearer.");
+  const spot = best.length >= 2 ? { lat: best.reduce((s, o) => s + o.lat, 0) / best.length, lng: best.reduce((s, o) => s + o.lng, 0) / best.length } : null;
+  return { head: top, lines, spot };
+}
+
+// What each outage looked like, in words.
+function details(o) {
+  const d = [];
+  if (o.to || o.er) d.push(o.to && !o.er ? "Timed out after 3 s (sent, nothing came back)" : o.er && !o.to ? "Failed instantly (couldn't be sent)" : "Some timeouts, some instant failures");
+  if (o.cfOk || o.cfBad) d.push(o.cfBad && !o.cfOk ? "Cloudflare failed too, so your phone's connection was down" : o.cfOk && !o.cfBad ? "Cloudflare still answered, so only the path to Google failed" : "Cloudflare failed part of the time");
+  if (o.newIp === true) d.push("New address afterward: the connection was rebuilt");
+  else if (o.newIp === false) d.push("Same address afterward");
+  else if (o.waitIp) d.push("Checking the address…");
+  if (o.v != null) d.push(Math.round(o.v) + " mph");
+  if (o.conn && o.conn.type) d.push("Chrome saw " + o.conn.type);
+  return d;
+}
+navigator.connection?.addEventListener("change", () => {
+  const c = connNow(); if (!on || !c) return;
+  const last = [...S.events].reverse().find(e => e.kind === "conn");
+  if (last && last.type === c.type && last.eff === c.eff) return;
+  S.events.push({ kind: "conn", t: Date.now(), ...c, ...here() }); render();
+});
+addEventListener("offline", () => { if (on) { S.events.push({ kind: "offline", t: Date.now(), ...here() }); render(); } });
+addEventListener("online", () => { if (on) { S.events.push({ kind: "online", t: Date.now(), ...here() }); lookup(); render(); } });
 
 function closeOpen() { const all = outs(), o = all[all.length - 1]; if (o && o.open) { o.open = false; o.end = Date.now(); } }
 
@@ -154,7 +230,7 @@ function startGeo() {
   if (!("geolocation" in navigator)) { $("loc").textContent = "Location: not available in this browser"; return; }
   $("loc").textContent = "Location: asking…";
   watch = navigator.geolocation.watchPosition(p => {
-    pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy };
+    pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, speed: p.coords.speed };
     const last = S.route[S.route.length - 1];
     if (!last || dist(last, pos) > 15) { S.route.push({ lat: pos.lat, lng: pos.lng, t: Date.now() }); if (S.route.length > 4000) S.route.shift(); }
     $("loc").textContent = "Location: on (±" + Math.round(pos.acc) + " m)";
@@ -184,25 +260,39 @@ function render() {
   $("sDrops").textContent = s.filter(x => x.ms === null).length;
   $("sLong").textContent = all.length ? dur(Math.max(...all.map(outLen))) : "–";
   $("sMed").textContent = oks.length ? sp(oks[Math.floor(oks.length / 2)]) : "–";
+  const sm = summary(); $("sumHead").textContent = sm.head; const box = $("sum"); box.replaceChildren();
+  for (const t of sm.lines) { const p = document.createElement("p"); p.textContent = t; box.append(p); }
+  if (sm.spot) { const a = document.createElement("a"); a.href = "https://www.google.com/maps?q=" + sm.spot.lat.toFixed(5) + "," + sm.spot.lng.toFixed(5); a.target = "_blank"; a.rel = "noopener"; a.textContent = "See the trouble spot on Google Maps"; box.append(a); }
   const log = $("log"); log.replaceChildren();
   if (!S.events.length) { const li = document.createElement("li"); li.className = "soft"; li.textContent = "None yet."; log.append(li); }
   for (const e of [...S.events].reverse().slice(0, 200)) {
     const li = document.createElement("li"), a = document.createElement("span"), b = document.createElement("span");
+    const SPEED = { "slow-2g": "very slow", "2g": "slow", "3g": "medium", "4g": "fast" };
     if (e.kind === "out") {
       a.textContent = clock(e.start) + " · " + e.n + (e.n === 1 ? " ping" : " pings") + " missed" + (e.net ? " on " + e.net : "");
       b.className = "red"; b.style.fontWeight = 700; b.textContent = e.open ? "ongoing" : "about " + dur(outLen(e));
-    } else {
-      a.textContent = clock(e.t) + " · network changed from " + e.from + " to " + e.to;
-    }
+    } else a.textContent = clock(e.t) + " · " + ({
+      net: () => "network changed from " + e.from + " to " + e.to,
+      ip: () => "connection got a new address",
+      conn: () => "Chrome saw a change: " + (e.type || "connection") + (e.eff ? ", speed estimate " + (SPEED[e.eff] || e.eff) : ""),
+      offline: () => "Chrome reported offline",
+      online: () => "Chrome back online",
+    }[e.kind] || (() => e.kind))();
     li.append(a);
     if (e.lat != null) { const m = document.createElement("a"); m.href = "https://www.google.com/maps?q=" + e.lat.toFixed(5) + "," + e.lng.toFixed(5); m.target = "_blank"; m.rel = "noopener"; m.textContent = "Map"; m.className = "soft"; b.append(e.kind === "out" ? " · " : "", m); }
-    li.append(b); log.append(li);
+    li.append(b);
+    if (e.kind === "out" && !e.open) {
+      const v = verdict(e), h = document.createElement("div"), w = document.createElement("div");
+      h.className = "verdict"; h.textContent = v.title; w.className = "why"; w.textContent = v.why; li.append(h, w);
+      const d = details(e); if (d.length) { const p = document.createElement("div"); p.className = "soft why"; p.textContent = "Evidence: " + d.join(" · "); li.append(p); }
+    }
+    log.append(li);
   }
   draw(); drawMap();
 }
 
-const probe = document.createElement("i"); probe.style.display = "none"; document.body.append(probe);
-const col = v => { probe.style.color = "var(" + v + ")"; return getComputedStyle(probe).color; };
+const swatch = document.createElement("i"); swatch.style.display = "none"; document.body.append(swatch);
+const col = v => { swatch.style.color = "var(" + v + ")"; return getComputedStyle(swatch).color; };
 const fit = c => { const w = c.clientWidth, h = c.clientHeight, d = devicePixelRatio || 1; if (c.width !== Math.round(w * d) || c.height !== Math.round(h * d)) { c.width = Math.round(w * d); c.height = Math.round(h * d); } const x = c.getContext("2d"); x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, w, h); return [x, w, h]; };
 
 function draw() {
@@ -243,7 +333,8 @@ function drawMap() {
     dotsKey = key; dots.clearLayers();
     for (const o of all) {
       const tip = document.createElement("div");
-      tip.textContent = clock(o.start) + " · " + (o.open ? "ongoing" : "about " + dur(outLen(o))) + (o.net ? " · " + o.net : "");
+      tip.textContent = [...(o.open ? [] : [verdict(o).title]), clock(o.start) + " · " + (o.open ? "ongoing" : "about " + dur(outLen(o))) + (o.net ? " · " + o.net : ""), ...details(o)].join("\n");
+      tip.style.whiteSpace = "pre-line";
       L.circleMarker([o.lat, o.lng], { radius: 9, color: "#ffffff", weight: 2, fillColor: "#d01c10", fillOpacity: 1 }).bindPopup(tip).addTo(dots);
     }
   }
